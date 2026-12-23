@@ -21,11 +21,17 @@ jobs:
             echo "No parts to join yet."
             exit 0
           fi
-          while IFS='|' read -r ident target sha; do
+          joined=0
+          while IFS='|' read -r ident target sha || [ -n "$ident" ]; do
             [ -z "$ident" ] && continue
             cat .parts/"$ident".*.b64 | base64 -d | unxz -c > "$target"
             echo "$sha  $target" | sha256sum -c -
+            joined=$((joined + 1))
           done < .parts/manifest.txt
+          if [ "$joined" -eq 0 ]; then
+            echo "The manifest has no entries."
+            exit 1
+          fi
       - name: Rebuild the zip and commit
         run: |
           set -euo pipefail
@@ -45,6 +51,7 @@ jobs:
           PY2
           git rm -q -r .parts
           git add "Setup IPShare.ps1" IPShare.pyw ipshare_linux_host.py README.md IPShare.zip
+          git diff --cached --stat
           git -c user.name="IPShare" -c user.email="ipshare@localhost" commit -q -m "Add the full IPShare program, setup script, Linux host and zip"
           git push
       - name: Attach the zip to the release
