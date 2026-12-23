@@ -82,6 +82,10 @@ class AppError(Exception):
     """An error whose message is safe and useful to show to the user."""
 
 
+class ManualShareError(AppError):
+    """Internet sharing needs the one-time manual Sharing-tab step; the tunnel stays on."""
+
+
 # ---------------------------------------------------------------------------
 # Small helpers
 # ---------------------------------------------------------------------------
@@ -746,6 +750,7 @@ def nat_ics_add(tunnel_alias: str) -> dict:
     # Old failed runs can leave dead sharing flags in the Windows sharing store.
     # Clean them, restart the sharing service, then share in the right order.
     script = (
+        "$already = $false\n"
         "$reg = '%s'\n"
         "$oldScope = '%s'; $oldBackup = '%s'\n"
         "Set-ItemProperty -Path $reg -Name 'ScopeAddress' -Value '%s'\n"
@@ -816,16 +821,6 @@ def nat_ics_add(tunnel_alias: str) -> dict:
         "  if ([int]$privCfg.SharingConnectionType -ne 1) { throw 'The tunnel adapter is not shared as private.' }\n"
         "}\n"
         "try {\n"
-        "  Disable-AllICS\n"
-        "  Clear-StaleICS\n"
-        "  $svc = Get-Service SharedAccess -ErrorAction SilentlyContinue\n"
-        "  if ($null -eq $svc) { throw 'Internet Connection Sharing (SharedAccess) is not available on this PC.' }\n"
-        "  try { & sc.exe config SharedAccess start= demand | Out-Null } catch { }\n"
-        "  try { & regsvr32.exe /s hnetcfg.dll | Out-Null } catch { }\n"
-        "  Stop-Service SharedAccess -Force -ErrorAction SilentlyContinue\n"
-        "  Start-Sleep -Seconds 2\n"
-        "  Start-Service SharedAccess\n"
-        "  Start-Sleep -Seconds 5\n"
         "  $pubName = (Find-NetRoute -RemoteIPAddress '1.1.1.1' -ErrorAction Stop | Select-Object -First 1).InterfaceAlias\n"
         "  if (-not $pubName) { throw 'No internet connection found.' }\n"
         "  $names = @()\n"
@@ -836,37 +831,65 @@ def nat_ics_add(tunnel_alias: str) -> dict:
         "    }\n"
         "  } catch { }\n"
         "  $diag = 'internet adapter: ' + $pubName + '; tunnel: %s; adapters: ' + ($names -join ', ')\n"
-        "  $done = $false; $last = ''\n"
-        "  for ($i = 0; $i -lt 4 -and -not $done; $i++) {\n"
-        "    try {\n"
-        "      if ($i -eq 2) { Set-ItemProperty -Path $reg -Name 'ScopeAddressBackup' -Value '192.168.137.1' }\n"
-        "      if ($i -eq 3) { Set-ItemProperty -Path $reg -Name 'ScopeAddress' -Value $oldScope; Set-ItemProperty -Path $reg -Name 'ScopeAddressBackup' -Value $oldBackup }\n"
-        "      Enable-ICS $pubName '%s' ($i -eq 1 -or $i -eq 3); $done = $true\n"
+        "  try {\n"
+        "    $m0 = New-Object -ComObject HNetCfg.HNetShare\n"
+        "    $p0 = $false; $v0 = $false\n"
+        "    foreach ($c in @($m0.EnumEveryConnection)) {\n"
+        "      $n0 = ''\n"
+        "      try { $n0 = $m0.NetConnectionProps($c).Name } catch { continue }\n"
+        "      try {\n"
+        "        $cf0 = $m0.INetSharingConfigurationForINetConnection($c)\n"
+        "        if ($n0 -eq $pubName -and $cf0.SharingEnabled -and [int]$cf0.SharingConnectionType -eq 0) { $p0 = $true }\n"
+        "        if ($n0 -eq '%s' -and $cf0.SharingEnabled -and [int]$cf0.SharingConnectionType -eq 1) { $v0 = $true }\n"
+        "      } catch { }\n"
         "    }\n"
-        "    catch {\n"
-        "      $last = $_.Exception.Message\n"
-        "      Disable-AllICS\n"
-        "      if ($i -eq 1) { try { Restart-Service SharedAccess -ErrorAction SilentlyContinue; Start-Sleep -Seconds 5 } catch { } }\n"
-        "      Start-Sleep -Seconds 2\n"
+        "    $already = ($p0 -and $v0)\n"
+        "  } catch { }\n"
+        "  if (-not $already) {\n"
+        "    Disable-AllICS\n"
+        "    Clear-StaleICS\n"
+        "    $svc = Get-Service SharedAccess -ErrorAction SilentlyContinue\n"
+        "    if ($null -eq $svc) { throw 'Internet Connection Sharing (SharedAccess) is not available on this PC.' }\n"
+        "    try { & sc.exe config SharedAccess start= demand | Out-Null } catch { }\n"
+        "    try { & regsvr32.exe /s hnetcfg.dll | Out-Null } catch { }\n"
+        "    Stop-Service SharedAccess -Force -ErrorAction SilentlyContinue\n"
+        "    Start-Sleep -Seconds 2\n"
+        "    Start-Service SharedAccess\n"
+        "    Start-Sleep -Seconds 5\n"
+        "    $done = $false; $last = ''\n"
+        "    for ($i = 0; $i -lt 4 -and -not $done; $i++) {\n"
+        "      try {\n"
+        "        if ($i -eq 2) { Set-ItemProperty -Path $reg -Name 'ScopeAddressBackup' -Value '192.168.137.1' }\n"
+        "        if ($i -eq 3) { Set-ItemProperty -Path $reg -Name 'ScopeAddress' -Value $oldScope; Set-ItemProperty -Path $reg -Name 'ScopeAddressBackup' -Value $oldBackup }\n"
+        "        Enable-ICS $pubName '%s' ($i -eq 1 -or $i -eq 3); $done = $true\n"
+        "      }\n"
+        "      catch {\n"
+        "        $last = $_.Exception.Message\n"
+        "        Disable-AllICS\n"
+        "        if ($i -eq 1) { try { Restart-Service SharedAccess -ErrorAction SilentlyContinue; Start-Sleep -Seconds 5 } catch { } }\n"
+        "        Start-Sleep -Seconds 2\n"
+        "      }\n"
         "    }\n"
+        "    if (-not $done) { throw ($last + ' [' + $diag + ']') }\n"
         "  }\n"
-        "  if (-not $done) { throw ($last + ' [' + $diag + ']') }\n"
         "  Write-Output 'OK'\n"
         "} catch {\n"
-        "  Disable-AllICS\n"
+        "  if (-not $already) { Disable-AllICS }\n"
         "  try { Set-ItemProperty -Path $reg -Name 'ScopeAddress' -Value $oldScope } catch { }\n"
         "  try { Set-ItemProperty -Path $reg -Name 'ScopeAddressBackup' -Value $oldBackup } catch { }\n"
         "  throw\n"
-        "}\n" % (ICS_REG_PATH, old_scope, old_backup, HOST_ADDR, HOST_ADDR, alias, alias, alias)
+        "}\n" % (ICS_REG_PATH, old_scope, old_backup, HOST_ADDR, HOST_ADDR, alias, alias, alias, alias)
     )
     rc, out, err = powershell(script, timeout=150)
     if rc != 0 or "OK" not in out:
         detail = short(err or out or "Internet Connection Sharing failed", 500)
-        raise AppError(
-            detail
-            + " One-time fix to try: open ncpa.cpl, right-click your internet adapter, Properties, Sharing, "
-            "tick the box, pick IPShare in the list and press OK, then try again."
+        hint = (
+            " One-time fix: keep IPShare open. Open ncpa.cpl. Look for the tunnel adapter named '%s' "
+            "(IPShare keeps it on now, so it is in the list). Right-click your internet adapter, click Properties, "
+            "open the Sharing tab, tick the first box, pick '%s' in the list and press OK. "
+            "Then press 'Start sharing' again in IPShare." % (tunnel_alias, tunnel_alias)
         )
+        raise ManualShareError(detail + hint)
     return backup
 
 
@@ -2105,6 +2128,14 @@ class App:
             }
             self.invite = invite
             return True
+        except ManualShareError:
+            # Keep the tunnel on, so the tunnel adapter is in the ncpa.cpl list for the manual step.
+            self.nat_mode = "ics"
+            self.ui_log(
+                "Internet sharing needs one manual step. The tunnel '%s' stays on. Do the step in the message, "
+                "then press 'Start sharing' again." % TUNNEL_HOST
+            )
+            raise
         except Exception:
             self.ui_log("Undoing the partial setup...")
             self._cleanup_host()
