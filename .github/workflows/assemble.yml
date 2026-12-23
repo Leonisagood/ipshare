@@ -1,0 +1,53 @@
+name: Assemble IPShare files
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Join the parts and check them
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          parts=(.parts/*.b64)
+          if [ ${#parts[@]} -eq 0 ]; then
+            echo "No parts to join yet."
+            exit 0
+          fi
+          while IFS='|' read -r ident target sha; do
+            [ -z "$ident" ] && continue
+            cat .parts/"$ident".*.b64 | base64 -d | unxz -c > "$target"
+            echo "$sha  $target" | sha256sum -c -
+          done < .parts/manifest.txt
+      - name: Rebuild the zip and commit
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          parts=(.parts/*.b64)
+          if [ ${#parts[@]} -eq 0 ]; then
+            exit 0
+          fi
+          rm -rf dist
+          mkdir -p dist/IPShare
+          cp "Start IPShare.bat" "Setup IPShare.ps1" IPShare.pyw ipshare_linux_host.py README.md dist/IPShare/
+          python3 - <<'PY2'
+          import pathlib, zipfile
+          with zipfile.ZipFile("IPShare.zip", "w", zipfile.ZIP_DEFLATED) as z:
+              for p in sorted(pathlib.Path("dist/IPShare").iterdir()):
+                  z.write(p, "IPShare/" + p.name)
+          PY2
+          git rm -q -r .parts
+          git add "Setup IPShare.ps1" IPShare.pyw ipshare_linux_host.py README.md IPShare.zip
+          git -c user.name="IPShare" -c user.email="ipshare@localhost" commit -q -m "Add the full IPShare program, setup script, Linux host and zip"
+          git push
+      - name: Attach the zip to the release
+        run: gh release upload v1.0.0 IPShare.zip --clobber
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
