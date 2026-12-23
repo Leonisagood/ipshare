@@ -57,7 +57,7 @@ except Exception:  # pragma: no cover - only matters on machines without Tk
 
 APP_NAME = "IPShare"
 VERSION = "1.0"
-BUILD = "2026-12-23c"
+BUILD = "2026-12-23d"
 
 # Tunnel settings. 10.77.0.0/24 is used only inside the private tunnel.
 TUNNEL_HOST = "IPShareHost"      # WireGuard tunnel/service name on the host PC
@@ -753,6 +753,16 @@ def nat_ics_add(tunnel_alias: str) -> dict:
     script = (
         "$already = $false\n"
         "$diag = ''\n"
+        "function Get-ICSFacts {\n"
+        "  $f = @()\n"
+        "  foreach ($sn in @('SharedAccess','BFE','NetMan','Winmgmt')) {\n"
+        "    try { $s = Get-Service $sn -ErrorAction Stop; $f += ($sn + '=' + $s.Status + '/' + $s.StartType) } catch { $f += ($sn + '=missing') }\n"
+        "  }\n"
+        "  $dll = Join-Path $env:SystemRoot 'System32\\ipnathlp.dll'\n"
+        "  $sys = Join-Path $env:SystemRoot 'System32\\drivers\\ipnat.sys'\n"
+        "  $f += ('ipnathlp.dll=' + (Test-Path $dll) + ', ipnat.sys=' + (Test-Path $sys))\n"
+        "  return ($f -join ' ')\n"
+        "}\n"
         "$reg = '%s'\n"
         "$oldScope = '%s'; $oldBackup = '%s'\n"
         "Set-ItemProperty -Path $reg -Name 'ScopeAddress' -Value '%s'\n"
@@ -833,6 +843,7 @@ def nat_ics_add(tunnel_alias: str) -> dict:
         "    }\n"
         "  } catch { }\n"
         "  $diag = 'internet adapter: ' + $pubName + '; tunnel: %s; adapters: ' + ($names -join ', ')\n"
+        "  try { $diag += '; ' + (Get-ICSFacts) } catch { }\n"
         "  try {\n"
         "    $m0 = New-Object -ComObject HNetCfg.HNetShare\n"
         "    $p0 = $false; $v0 = $false\n"
@@ -852,12 +863,21 @@ def nat_ics_add(tunnel_alias: str) -> dict:
         "    Clear-StaleICS\n"
         "    $svc = Get-Service SharedAccess -ErrorAction SilentlyContinue\n"
         "    if ($null -eq $svc) { throw 'Internet Connection Sharing (SharedAccess) is not available on this PC.' }\n"
+        "    foreach ($dep in @('BFE','NetMan','Winmgmt')) {\n"
+        "      try {\n"
+        "        $ds = Get-Service $dep -ErrorAction SilentlyContinue\n"
+        "        if ($ds -and $ds.Status -ne 'Running' -and $ds.StartType -ne 'Disabled') { Start-Service $dep -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 800 }\n"
+        "      } catch { }\n"
+        "    }\n"
         "    try { & sc.exe config SharedAccess start= demand | Out-Null } catch { }\n"
         "    try { & regsvr32.exe /s hnetcfg.dll | Out-Null } catch { }\n"
         "    Stop-Service SharedAccess -Force -ErrorAction SilentlyContinue\n"
         "    Start-Sleep -Seconds 2\n"
-        "    Start-Service SharedAccess\n"
+        "    $startErr = ''\n"
+        "    try { Start-Service SharedAccess -ErrorAction Stop } catch { $startErr = $_.Exception.Message }\n"
         "    Start-Sleep -Seconds 5\n"
+        "    $svcNow = Get-Service SharedAccess -ErrorAction SilentlyContinue\n"
+        "    if ($startErr -or $null -eq $svcNow -or $svcNow.Status -ne 'Running') { throw ('The Windows sharing service (SharedAccess) cannot start. ' + $startErr) }\n"
         "    $done = $false; $last = ''\n"
         "    for ($i = 0; $i -lt 4 -and -not $done; $i++) {\n"
         "      try {\n"
@@ -891,12 +911,21 @@ def nat_ics_add(tunnel_alias: str) -> dict:
                 diag_line = line.strip()[len("IPSHARE-DIAG "):].strip()
         err_text = short(err or out or "Internet Connection Sharing failed", 300)
         detail = err_text + ((" [" + diag_line + "]") if diag_line else "")
-        hint = (
-            " One-time fix: keep IPShare open. Open ncpa.cpl. Look for the tunnel adapter named '%s' "
-            "(IPShare keeps it on now, so it is in the list). Right-click your internet adapter, click Properties, "
-            "open the Sharing tab, tick the first box, pick '%s' in the list and press OK. "
-            "Then press 'Start sharing' again in IPShare." % (tunnel_alias, tunnel_alias)
-        )
+        if "sharing service (SharedAccess) cannot start" in err_text:
+            hint = (
+                " This is a Windows problem, not an IPShare problem: the Windows Internet Connection Sharing service "
+                "does not start, so Windows cannot share the internet at all. Fix it like this: "
+                "1) right-click the Start button and open Terminal (Admin) or Command Prompt (Admin). "
+                "2) Type  sfc /scannow  and press Enter. Wait until it finishes. "
+                "3) Restart the PC. Then press 'Start sharing' again in IPShare."
+            )
+        else:
+            hint = (
+                " One-time fix: keep IPShare open. Open ncpa.cpl. Look for the tunnel adapter named '%s' "
+                "(IPShare keeps it on now, so it is in the list). Right-click your internet adapter, click Properties, "
+                "open the Sharing tab, tick the first box, pick '%s' in the list and press OK. "
+                "Then press 'Start sharing' again in IPShare." % (tunnel_alias, tunnel_alias)
+            )
         raise ManualShareError(detail + hint)
     return backup
 
@@ -964,7 +993,8 @@ def collect_diag_text() -> str:
         "  }\n"
         "} catch { 'sharing list error: ' + $_.Exception.Message }\n"
         "'--- sharing service ---'\n"
-        "try { Get-Service SharedAccess -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + ' | ' + $_.Status + ' | ' + $_.StartType } } catch { }\n"
+        "try { Get-Service -Name @('SharedAccess','BFE','NetMan','Winmgmt') -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + ' | ' + $_.Status + ' | ' + $_.StartType } } catch { }\n"
+        "try { 'ipnathlp.dll=' + (Test-Path (Join-Path $env:SystemRoot 'System32\\ipnathlp.dll')) + ' ipnat.sys=' + (Test-Path (Join-Path $env:SystemRoot 'System32\\drivers\\ipnat.sys')) } catch { }\n"
         "'--- sharing registry ---'\n"
         "try { $p = Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters' -ErrorAction SilentlyContinue; 'scope=' + $p.ScopeAddress + ' backup=' + $p.ScopeAddressBackup } catch { }\n"
         "try { $s = Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SharedAccess' -ErrorAction SilentlyContinue; 'indexes private=' + $s.PrivateIndex + ' public=' + $s.PublicIndex } catch { }\n"
