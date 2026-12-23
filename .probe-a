@@ -1,1 +1,0 @@
-Start-Process -FilePath 'msiexec.exe' -ArgumentList '/qn' -Wait
