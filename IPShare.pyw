@@ -828,28 +828,45 @@ def nat_ics_add(tunnel_alias: str) -> dict:
         "  Start-Sleep -Seconds 5\n"
         "  $pubName = (Find-NetRoute -RemoteIPAddress '1.1.1.1' -ErrorAction Stop | Select-Object -First 1).InterfaceAlias\n"
         "  if (-not $pubName) { throw 'No internet connection found.' }\n"
+        "  $names = @()\n"
+        "  try {\n"
+        "    $mm = New-Object -ComObject HNetCfg.HNetShare\n"
+        "    foreach ($c in @($mm.EnumEveryConnection)) {\n"
+        "      try { $pp = $mm.NetConnectionProps($c); $cc = $mm.INetSharingConfigurationForINetConnection($c); $names += ($pp.Name + '(' + $pp.Status + ')') } catch { }\n"
+        "    }\n"
+        "  } catch { }\n"
+        "  $diag = 'internet adapter: ' + $pubName + '; tunnel: %s; adapters: ' + ($names -join ', ')\n"
         "  $done = $false; $last = ''\n"
-        "  for ($i = 0; $i -lt 3 -and -not $done; $i++) {\n"
-        "    try { Enable-ICS $pubName '%s' ($i -eq 1); $done = $true }\n"
+        "  for ($i = 0; $i -lt 4 -and -not $done; $i++) {\n"
+        "    try {\n"
+        "      if ($i -eq 2) { Set-ItemProperty -Path $reg -Name 'ScopeAddressBackup' -Value '192.168.137.1' }\n"
+        "      if ($i -eq 3) { Set-ItemProperty -Path $reg -Name 'ScopeAddress' -Value $oldScope; Set-ItemProperty -Path $reg -Name 'ScopeAddressBackup' -Value $oldBackup }\n"
+        "      Enable-ICS $pubName '%s' ($i -eq 1 -or $i -eq 3); $done = $true\n"
+        "    }\n"
         "    catch {\n"
         "      $last = $_.Exception.Message\n"
         "      Disable-AllICS\n"
-        "      if ($i -eq 1) { try { Restart-Service SharedAccess -ErrorAction SilentlyContinue } catch { }; Start-Sleep -Seconds 4 }\n"
-        "      Start-Sleep -Seconds 3\n"
+        "      if ($i -eq 1) { try { Restart-Service SharedAccess -ErrorAction SilentlyContinue; Start-Sleep -Seconds 5 } catch { } }\n"
+        "      Start-Sleep -Seconds 2\n"
         "    }\n"
         "  }\n"
-        "  if (-not $done) { throw $last }\n"
+        "  if (-not $done) { throw ($last + ' [' + $diag + ']') }\n"
         "  Write-Output 'OK'\n"
         "} catch {\n"
         "  Disable-AllICS\n"
         "  try { Set-ItemProperty -Path $reg -Name 'ScopeAddress' -Value $oldScope } catch { }\n"
         "  try { Set-ItemProperty -Path $reg -Name 'ScopeAddressBackup' -Value $oldBackup } catch { }\n"
         "  throw\n"
-        "}\n" % (ICS_REG_PATH, old_scope, old_backup, HOST_ADDR, HOST_ADDR, alias, alias)
+        "}\n" % (ICS_REG_PATH, old_scope, old_backup, HOST_ADDR, HOST_ADDR, alias, alias, alias)
     )
     rc, out, err = powershell(script, timeout=150)
     if rc != 0 or "OK" not in out:
-        raise AppError(short(err or out or "Internet Connection Sharing failed"))
+        detail = short(err or out or "Internet Connection Sharing failed", 500)
+        raise AppError(
+            detail
+            + " One-time fix to try: open ncpa.cpl, right-click your internet adapter, Properties, Sharing, "
+            "tick the box, pick IPShare in the list and press OK, then try again."
+        )
     return backup
 
 
