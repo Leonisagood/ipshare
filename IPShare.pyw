@@ -750,6 +750,7 @@ def nat_ics_add(tunnel_alias: str) -> dict:
         "$oldScope = '%s'; $oldBackup = '%s'\n"
         "Set-ItemProperty -Path $reg -Name 'ScopeAddress' -Value '%s'\n"
         "Set-ItemProperty -Path $reg -Name 'ScopeAddressBackup' -Value '%s'\n"
+        "try { New-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SharedAccess' -Name 'EnableRebootPersistConnection' -Value 1 -PropertyType DWord -Force | Out-Null } catch { }\n"
         "function Disable-AllICS {\n"
         "  try {\n"
         "    $m = New-Object -ComObject HNetCfg.HNetShare\n"
@@ -768,10 +769,8 @@ def nat_ics_add(tunnel_alias: str) -> dict:
         "    $q = New-Object System.Management.ObjectQuery('SELECT * FROM HNet_ConnectionProperties')\n"
         "    $sr = New-Object System.Management.ManagementObjectSearcher($sc, $q)\n"
         "    foreach ($e in @($sr.Get())) {\n"
-        "      if ([bool]$e['IsIcsPrivate'] -or [bool]$e['IsIcsPublic']) {\n"
-        "        $e['IsIcsPrivate'] = $false; $e['IsIcsPublic'] = $false\n"
-        "        $e.Put() | Out-Null\n"
-        "      }\n"
+        "      if ([bool]$e['IsIcsPrivate']) { $e['IsIcsPrivate'] = $false; $e.Put() | Out-Null }\n"
+        "      if ([bool]$e['IsIcsPublic']) { $e['IsIcsPublic'] = $false; $e.Put() | Out-Null }\n"
         "    }\n"
         "  } catch { }\n"
         "  $sa = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SharedAccess'\n"
@@ -784,31 +783,45 @@ def nat_ics_add(tunnel_alias: str) -> dict:
         "  } catch { }\n"
         "}\n"
         "function Enable-ICS {\n"
-        "  param($pubName, $privName)\n"
+        "  param($pubName, $privName, [bool]$privFirst)\n"
         "  $m = New-Object -ComObject HNetCfg.HNetShare\n"
         "  $pub = $null; $priv = $null\n"
         "  foreach ($c in @($m.EnumEveryConnection)) {\n"
-        "    $n = $m.NetConnectionProps($c).Name\n"
+        "    $n = ''\n"
+        "    try { $n = $m.NetConnectionProps($c).Name } catch { continue }\n"
         "    if ($n -eq $pubName) { $pub = $c }\n"
         "    if ($n -eq $privName) { $priv = $c }\n"
         "  }\n"
-        "  if ($null -eq $pub) { throw ('Internet adapter not found: ' + $pubName) }\n"
-        "  if ($null -eq $priv) { throw 'Tunnel adapter not found: %s' }\n"
+        "  if ($null -eq $pub) { throw ('Internet adapter not found in the sharing list: ' + $pubName) }\n"
+        "  if ($null -eq $priv) { throw 'Tunnel adapter not found in the sharing list: %s' }\n"
         "  $pubCfg = $m.INetSharingConfigurationForINetConnection($pub)\n"
         "  $privCfg = $m.INetSharingConfigurationForINetConnection($priv)\n"
-        "  if (-not $pubCfg.SharingEnabled) { $pubCfg.EnableSharing(0) }\n"
-        "  Start-Sleep -Seconds 1\n"
-        "  if (-not $privCfg.SharingEnabled) { $privCfg.EnableSharing(1) }\n"
+        "  $step = 'enable internet adapter'\n"
+        "  try {\n"
+        "    if ($privFirst) {\n"
+        "      $step = 'enable tunnel adapter'\n"
+        "      if (-not $privCfg.SharingEnabled) { $privCfg.EnableSharing(1) }\n"
+        "      Start-Sleep -Seconds 1\n"
+        "      $step = 'enable internet adapter'\n"
+        "      if (-not $pubCfg.SharingEnabled) { $pubCfg.EnableSharing(0) }\n"
+        "    } else {\n"
+        "      if (-not $pubCfg.SharingEnabled) { $pubCfg.EnableSharing(0) }\n"
+        "      Start-Sleep -Seconds 1\n"
+        "      $step = 'enable tunnel adapter'\n"
+        "      if (-not $privCfg.SharingEnabled) { $privCfg.EnableSharing(1) }\n"
+        "    }\n"
+        "  } catch { throw ($step + ': ' + $_.Exception.Message) }\n"
         "  Start-Sleep -Seconds 3\n"
         "  if ([int]$pubCfg.SharingConnectionType -ne 0) { throw 'The internet adapter is not shared as public.' }\n"
         "  if ([int]$privCfg.SharingConnectionType -ne 1) { throw 'The tunnel adapter is not shared as private.' }\n"
         "}\n"
         "try {\n"
-        "  Clear-StaleICS\n"
         "  Disable-AllICS\n"
+        "  Clear-StaleICS\n"
         "  $svc = Get-Service SharedAccess -ErrorAction SilentlyContinue\n"
         "  if ($null -eq $svc) { throw 'Internet Connection Sharing (SharedAccess) is not available on this PC.' }\n"
         "  try { & sc.exe config SharedAccess start= demand | Out-Null } catch { }\n"
+        "  try { & regsvr32.exe /s hnetcfg.dll | Out-Null } catch { }\n"
         "  Stop-Service SharedAccess -Force -ErrorAction SilentlyContinue\n"
         "  Start-Sleep -Seconds 2\n"
         "  Start-Service SharedAccess\n"
@@ -817,12 +830,12 @@ def nat_ics_add(tunnel_alias: str) -> dict:
         "  if (-not $pubName) { throw 'No internet connection found.' }\n"
         "  $done = $false; $last = ''\n"
         "  for ($i = 0; $i -lt 3 -and -not $done; $i++) {\n"
-        "    try { Enable-ICS $pubName '%s'; $done = $true }\n"
+        "    try { Enable-ICS $pubName '%s' ($i -eq 1); $done = $true }\n"
         "    catch {\n"
         "      $last = $_.Exception.Message\n"
         "      Disable-AllICS\n"
+        "      if ($i -eq 1) { try { Restart-Service SharedAccess -ErrorAction SilentlyContinue } catch { }; Start-Sleep -Seconds 4 }\n"
         "      Start-Sleep -Seconds 3\n"
-        "      try { Start-Service SharedAccess -ErrorAction SilentlyContinue } catch { }\n"
         "    }\n"
         "  }\n"
         "  if (-not $done) { throw $last }\n"
@@ -871,6 +884,55 @@ def restore_ics_scope(backup: dict) -> None:
     if old_backup:
         script += "Set-ItemProperty -Path $p -Name 'ScopeAddressBackup' -Value '%s'; " % old_backup
     powershell(script, timeout=20)
+
+
+def tail_text(path: Path, limit: int = 120000) -> str:
+    """Last part of a text file, or an empty string when the file is missing."""
+    try:
+        data = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    return data[-limit:]
+
+
+def collect_diag_text() -> str:
+    """Plain-text facts about this PC, used by the 'Save log file' button."""
+    script = (
+        "'Windows: ' + [System.Environment]::OSVersion.VersionString\n"
+        "try { 'Edition: ' + (Get-CimInstance Win32_OperatingSystem).Caption } catch { }\n"
+        "'--- network adapters ---'\n"
+        "try { Get-NetAdapter -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + ' | ' + $_.InterfaceDescription + ' | ' + $_.Status } } catch { }\n"
+        "'--- IPv4 addresses ---'\n"
+        "try { Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | ForEach-Object { $_.InterfaceAlias + ' | ' + $_.IPAddress + '/' + $_.PrefixLength } } catch { }\n"
+        "'--- Internet sharing list ---'\n"
+        "try {\n"
+        "  $m = New-Object -ComObject HNetCfg.HNetShare\n"
+        "  foreach ($c in @($m.EnumEveryConnection)) {\n"
+        "    try {\n"
+        "      $p = $m.NetConnectionProps($c)\n"
+        "      $cf = $m.INetSharingConfigurationForINetConnection($c)\n"
+        "      $p.Name + ' | status=' + $p.Status + ' | shared=' + $cf.SharingEnabled + ' | type=' + $cf.SharingConnectionType\n"
+        "    } catch { 'connection error: ' + $_.Exception.Message }\n"
+        "  }\n"
+        "} catch { 'sharing list error: ' + $_.Exception.Message }\n"
+        "'--- sharing service ---'\n"
+        "try { Get-Service SharedAccess -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + ' | ' + $_.Status + ' | ' + $_.StartType } } catch { }\n"
+        "'--- sharing registry ---'\n"
+        "try { $p = Get-ItemProperty -Path 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters' -ErrorAction SilentlyContinue; 'scope=' + $p.ScopeAddress + ' backup=' + $p.ScopeAddressBackup } catch { }\n"
+        "try { $s = Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SharedAccess' -ErrorAction SilentlyContinue; 'indexes private=' + $s.PrivateIndex + ' public=' + $s.PublicIndex } catch { }\n"
+        "'--- tunnel services ---'\n"
+        "try { Get-Service -Name 'WireGuardTunnel$*' -ErrorAction SilentlyContinue | ForEach-Object { $_.Name + ' | ' + $_.Status } } catch { }\n"
+        "'--- Windows NAT feature ---'\n"
+        "try { if (Get-Command Get-NetNat -ErrorAction SilentlyContinue) { $n = @(Get-NetNat -ErrorAction SilentlyContinue); if ($n.Count -eq 0) { 'no NAT rule' } else { $n | ForEach-Object { $_.Name + ' | ' + $_.InternalIPInterfaceAddressPrefix } } } else { 'Get-NetNat not available' } } catch { 'Get-NetNat error: ' + $_.Exception.Message }\n"
+    )
+    try:
+        rc, out, err = powershell(script, timeout=40)
+    except Exception as exc:  # noqa: BLE001 - diagnostics must never stop the log save
+        return "PC information failed: %s" % exc
+    text = out or ""
+    if err:
+        text += "\n[PowerShell messages]\n" + err
+    return text or "(no information)"
 
 
 def firewall_ensure() -> None:
@@ -1745,6 +1807,8 @@ class App:
         log_head.pack(fill="x")
         tk.Label(log_head, text="Activity", background=UI_BG, foreground=TEXT_COLOR, font=(FONT_UI, 10, "bold")).pack(side="left")
         tk.Label(log_head, text="   What the app is doing, newest at the bottom", background=UI_BG, foreground=MUTED_COLOR, font=(FONT_UI, 8)).pack(side="left", pady=(2, 0))
+        self.btn_save_log = ttk.Button(log_head, text="Save log file", command=self.on_save_log)
+        self.btn_save_log.pack(side="right")
         log_wrap = tk.Frame(main, background=BORDER_COLOR)
         log_wrap.pack(fill="both", expand=False, pady=(4, 0))
         self.log_text = ScrolledText(
@@ -1773,6 +1837,15 @@ class App:
         self.log_text.insert("end", "[%s] %s\n" % (time.strftime("%H:%M:%S"), message))
         self.log_text.see("end")
         self.log_text.configure(state="disabled")
+        try:
+            log_path = data_dir() / "activity.log"
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write("[%s] %s\n" % (time.strftime("%Y-%m-%d"), message))
+            if log_path.stat().st_size > 400000:
+                keep = log_path.read_text(encoding="utf-8", errors="replace")[-150000:]
+                log_path.write_text(keep, encoding="utf-8")
+        except Exception:
+            pass
 
     def _drain(self) -> None:
         try:
@@ -1850,6 +1923,7 @@ class App:
         self.btn_myip.configure(state=state(not busy))
         self.btn_host_ping.configure(state=state(not busy))
         self.btn_friend_ping.configure(state=state(not busy))
+        self.btn_save_log.configure(state=state(not busy))
 
     # ----- start-up cleanup ------------------------------------------------
 
@@ -2287,6 +2361,57 @@ class App:
         self.host_friend.configure(text="")
         if error is None:
             self._append_log("Sharing is off. The tunnel and internet sharing are stopped.")
+
+    def on_save_log(self) -> None:
+        self.start_task("Saving the log file...", self._task_save_log, self._after_save_log)
+
+    def _task_save_log(self) -> str:
+        lines = []
+        lines.append("IPShare log")
+        lines.append("Saved: %s" % time.strftime("%Y-%m-%d %H:%M:%S"))
+        lines.append("Version: %s" % VERSION)
+        lines.append(
+            "Mode: %s | host running: %s | friend connected: %s | WireGuard ready: %s"
+            % (self.nat_mode or "-", self.host_running, self.friend_running, self.wireguard_ready)
+        )
+        lines.append("")
+        lines.append("=== Activity log ===")
+        lines.append(tail_text(data_dir() / "activity.log").strip() or "(empty)")
+        lines.append("")
+        lines.append("=== Problem details (error.log) ===")
+        lines.append(tail_text(data_dir() / "error.log", 40000).strip() or "(no entries)")
+        lines.append("")
+        lines.append("=== PC information ===")
+        lines.append(collect_diag_text())
+        path = data_dir() / "ipshare-log.txt"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return str(path)
+
+    def _after_save_log(self, result, error) -> None:
+        if error is not None or not result:
+            return
+        path = result
+        self._append_log("Log saved to: %s" % path)
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(path)
+        except Exception:
+            pass
+        try:
+            os.startfile(path)  # type: ignore[attr-defined]
+        except Exception:
+            try:
+                subprocess.Popen(["notepad.exe", path])
+            except Exception:
+                pass
+        try:
+            messagebox.showinfo(
+                "IPShare",
+                "The log file is ready:\n%s\n\nThe path was copied. Send this file to your helper." % path,
+                parent=self.root,
+            )
+        except Exception:
+            pass
 
     def on_copy_invite(self) -> None:
         if not self.invite:
