@@ -57,6 +57,7 @@ except Exception:  # pragma: no cover - only matters on machines without Tk
 
 APP_NAME = "IPShare"
 VERSION = "1.0"
+BUILD = "2026-12-23c"
 
 # Tunnel settings. 10.77.0.0/24 is used only inside the private tunnel.
 TUNNEL_HOST = "IPShareHost"      # WireGuard tunnel/service name on the host PC
@@ -751,6 +752,7 @@ def nat_ics_add(tunnel_alias: str) -> dict:
     # Clean them, restart the sharing service, then share in the right order.
     script = (
         "$already = $false\n"
+        "$diag = ''\n"
         "$reg = '%s'\n"
         "$oldScope = '%s'; $oldBackup = '%s'\n"
         "Set-ItemProperty -Path $reg -Name 'ScopeAddress' -Value '%s'\n"
@@ -870,19 +872,25 @@ def nat_ics_add(tunnel_alias: str) -> dict:
         "        Start-Sleep -Seconds 2\n"
         "      }\n"
         "    }\n"
-        "    if (-not $done) { throw ($last + ' [' + $diag + ']') }\n"
+        "    if (-not $done) { throw $last }\n"
         "  }\n"
         "  Write-Output 'OK'\n"
         "} catch {\n"
         "  if (-not $already) { Disable-AllICS }\n"
         "  try { Set-ItemProperty -Path $reg -Name 'ScopeAddress' -Value $oldScope } catch { }\n"
         "  try { Set-ItemProperty -Path $reg -Name 'ScopeAddressBackup' -Value $oldBackup } catch { }\n"
+        "  Write-Output ('IPSHARE-DIAG ' + $diag)\n"
         "  throw\n"
         "}\n" % (ICS_REG_PATH, old_scope, old_backup, HOST_ADDR, HOST_ADDR, alias, alias, alias, alias)
     )
     rc, out, err = powershell(script, timeout=150)
     if rc != 0 or "OK" not in out:
-        detail = short(err or out or "Internet Connection Sharing failed", 500)
+        diag_line = ""
+        for line in (out or "").splitlines():
+            if line.strip().startswith("IPSHARE-DIAG "):
+                diag_line = line.strip()[len("IPSHARE-DIAG "):].strip()
+        err_text = short(err or out or "Internet Connection Sharing failed", 300)
+        detail = err_text + ((" [" + diag_line + "]") if diag_line else "")
         hint = (
             " One-time fix: keep IPShare open. Open ncpa.cpl. Look for the tunnel adapter named '%s' "
             "(IPShare keeps it on now, so it is in the list). Right-click your internet adapter, click Properties, "
@@ -1865,7 +1873,7 @@ class App:
             highlightthickness=0,
         )
         self.log_text.pack(fill="both", expand=True, padx=1, pady=1)
-        self._append_log("IPShare is ready.")
+        self._append_log("IPShare %s is ready (build %s)." % (VERSION, BUILD))
 
     # ----- thread-safe UI helpers ------------------------------------------
 
@@ -2417,7 +2425,7 @@ class App:
         lines = []
         lines.append("IPShare log")
         lines.append("Saved: %s" % time.strftime("%Y-%m-%d %H:%M:%S"))
-        lines.append("Version: %s" % VERSION)
+        lines.append("Version: %s (build %s)" % (VERSION, BUILD))
         lines.append(
             "Mode: %s | host running: %s | friend connected: %s | WireGuard ready: %s"
             % (self.nat_mode or "-", self.host_running, self.friend_running, self.wireguard_ready)
